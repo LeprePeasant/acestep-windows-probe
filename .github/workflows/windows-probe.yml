@@ -1,4 +1,4 @@
-name: "Версии MSVC"
+name: "SDK, Ninja и активация v142"
 "on":
   workflow_dispatch: {}
 permissions: {}
@@ -12,30 +12,29 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: "Проверка версий без компиляции"
-        shell: powershell
+        shell: pwsh
         timeout-minutes: 4
         run: |
           $ErrorActionPreference = 'Stop'
-          $found = @()
-          $roots = @('C:\Program Files\Microsoft Visual Studio','C:\Program Files (x86)\Microsoft Visual Studio')
-          foreach ($root in $roots) {
-              $dirs = Get-ChildItem -Path "$root\*\*\VC\Tools\MSVC\*" -Directory -ErrorAction SilentlyContinue
-              foreach ($dir in $dirs) {
-                  if ($dir.Name -notmatch '^\d+\.\d+\.\d+$') { continue }
-                  $bin = Join-Path $dir.FullName 'bin\Hostx64\x64'
-                  if (!(Test-Path -LiteralPath "$bin\cl.exe" -PathType Leaf)) { continue }
-                  $v = [Diagnostics.FileVersionInfo]::GetVersionInfo("$bin\cl.exe")
-                  $found += [ordered]@{
-                      tools = $dir.Name
-                      compiler = '{0}.{1}.{2}.{3}' -f $v.FileMajorPart,$v.FileMinorPart,$v.FileBuildPart,$v.FilePrivatePart
-                      linker = Test-Path -LiteralPath "$bin\link.exe" -PathType Leaf
-                      headers = Test-Path -LiteralPath "$($dir.FullName)\include\vector" -PathType Leaf
-                      crt = Test-Path -LiteralPath "$($dir.FullName)\lib\x64\libcmt.lib" -PathType Leaf
-                  }
-              }
+$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -version '[17,18)' -products '*' -property installationPath
+          $bat = "$vs\VC\Auxiliary\Build\vcvarsall.bat"
+          $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
+          $versions = @(Get-ChildItem "$kits\Include" -Directory -Name | Where-Object { $_ -match '^10\.0\.\d+\.0$' })
+          "SDK: $($versions -join ', ')"
+          $before = ninja.exe --version
+          $lines = & cmd.exe /d /s /c ('""{0}" x64 10.0.22621.0 -vcvars_ver=14.29 >nul && set"' -f $bat)
+          if ($LASTEXITCODE) { throw 'vcvarsall' }
+          foreach ($line in $lines) {
+            if ($line -match '^(Path|INCLUDE|LIB|LIBPATH|VCToolsInstallDir|WindowsSdkDir|WindowsSDKVersion|UniversalCRTSdkDir|UCRTVersion)=(.*)$') {
+              [Environment]::SetEnvironmentVariable($Matches[1],$Matches[2],'Process')
+            }
           }
-          $image = if ($env:ImageVersion -match '^[0-9.]+$') { $env:ImageVersion } else { 'unknown' }
-          $cm = @(cmake.exe --version)[0]
-          if ($cm -notmatch '^cmake version ([0-9.]+)$') { throw 'CMake version unavailable' }
-          [ordered]@{image=$image;cmake=$Matches[1];toolsets=$found;build_allowed=$false} | ConvertTo-Json -Compress -Depth 5
-          if (!$found.Count) { exit 1 }
+          $cl = (Get-Command cl.exe).Source
+          $link = (Get-Command link.exe).Source
+          $ver = (Get-Item $cl).VersionInfo.FileVersionRaw.ToString()
+          $sdk = $env:WindowsSDKVersion.TrimEnd('\')
+          $base = $env:WindowsSdkDir
+          $missing = @("Include\$sdk\um\Windows.h","Include\$sdk\ucrt\stdio.h","Include\$sdk\shared\sdkddkver.h","Lib\$sdk\um\x64\kernel32.lib","Lib\$sdk\ucrt\x64\ucrt.lib","bin\$sdk\x64\rc.exe","bin\$sdk\x64\mt.exe") | Where-Object { !(Test-Path -LiteralPath (Join-Path $base $_) -PathType Leaf) }
+          $ok = $cl -like '*\14.29.30133\bin\Hostx64\x64\cl.exe' -and $link -eq (Join-Path (Split-Path $cl) 'link.exe')
+          [ordered]@{image=$env:ImageVersion;sdk=$sdk;missing=@($missing);ninjaBefore=$before;ninja=(ninja.exe --version);cmake=@(cmake.exe --version)[0];cl=$ver;v142x64=$ok;build_allowed=$false} | ConvertTo-Json -Compress
+          if (!$ok -or $missing -or $sdk -ne '10.0.22621.0' -or $ver -ne '19.29.30159.0') { exit 1 }
