@@ -1,0 +1,119 @@
+name: ACE CUDA 13 trial 1
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  synth:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.repository == 'LeprePeasant/acestep-windows-probe'
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: Проверка инструментов и сборка без публикации
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:GITHUB_REF -ne 'refs/heads/main' -or $env:GITHUB_RUN_ATTEMPT -ne '1') { throw 'Недопустимый запуск' }
+          $root = (New-Item -ItemType Directory "$env:RUNNER_TEMP\vf").FullName
+          Set-Location $root
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -version '[17,18)' -products '*' -property installationPath
+          $bat = "$vs\VC\Auxiliary\Build\vcvarsall.bat"
+          Push-Location -LiteralPath (Split-Path -LiteralPath $bat)
+          try {
+            $lines = & cmd.exe /d /c 'call vcvarsall.bat x64 10.0.22621.0 -vcvars_ver=14.29 >nul && set'
+            if ($LASTEXITCODE) { throw 'vcvarsall' }
+          } finally { Pop-Location }
+          foreach ($line in $lines) {
+            if ($line -match '^(Path|INCLUDE|LIB|LIBPATH|VCToolsInstallDir|WindowsSdkDir|WindowsSDKVersion|UniversalCRTSdkDir|UCRTVersion)=(.*)$') {
+              [Environment]::SetEnvironmentVariable($Matches[1],$Matches[2],'Process')
+            }
+          }
+          $cl = (Get-Command cl.exe).Source
+          if ($cl -notlike '*\14.29.30133\bin\Hostx64\x64\cl.exe' -or (Get-Item $cl).VersionInfo.FileVersionRaw.ToString() -ne '19.29.30159.0') { throw 'MSVC' }
+          if ((cmake --version)[0] -ne 'cmake version 3.31.6' -or (ninja --version) -ne '1.13.2' -or $env:WindowsSDKVersion.TrimEnd('\') -ne '10.0.22621.0') { throw 'CMake / Ninja / SDK' }
+          function Get-PinnedSource($dir,$url,$rev) {
+            git init -q $dir
+            git -C $dir fetch --no-tags --depth=1 $url $rev
+            if ((git -C $dir rev-parse FETCH_HEAD) -ne $rev) { throw 'SHA' }
+            git -C $dir checkout -q --detach $rev
+          }
+          Get-PinnedSource src 'https://github.com/ServeurpersoCom/acestep.cpp' 'fa337757a0a0d4a576d129bb45dbef00ceced73c'
+          if ((git -C src rev-parse HEAD:ggml) -ne 'c044c6f03892f9d5e98213b05f8afea1f8b0d3c9') { throw 'gitlink' }
+          Get-PinnedSource src/ggml 'https://github.com/ServeurpersoCom/ggml.git' 'c044c6f03892f9d5e98213b05f8afea1f8b0d3c9'
+          $cuda = (New-Item -ItemType Directory "$root\cuda").FullName
+          $packages = '[{"version":"13.1.115","relative_path":"cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-13.1.115-archive.zip","sha256":"cd3865bed3035f8773e4a6b6a83e78c57d704fdd136707e2d4813dda9b39e416","bytes":31221136,"group":"candidate"},{"version":"13.1.115","relative_path":"cuda_crt/windows-x86_64/cuda_crt-windows-x86_64-13.1.115-archive.zip","sha256":"70ceb7b7c5ef29fab700000fd0b127b7ffd4c8a78eac413ed2c39eb94437580c","bytes":138701,"group":"candidate"},{"version":"13.1.115","relative_path":"cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-13.1.115-archive.zip","sha256":"23dd0b6cde26c5a3c9a86e9e29f4067449e32e0e6e220c2a9ffbaeee32277db3","bytes":3421112,"group":"candidate"},{"version":"13.1.80","relative_path":"cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-13.1.80-archive.zip","sha256":"e6f76dba2be1850a08168e90d868b12368aacb6c7d71871efb019f2d9648e877","bytes":3035009,"group":"candidate"},{"version":"13.1.115","relative_path":"libnvvm/windows-x86_64/libnvvm-windows-x86_64-13.1.115-archive.zip","sha256":"79467dd741bb2e13b63370446d0049e6a382b0955b001ab65f2fb37a6a0ff9b7","bytes":53935842,"group":"candidate"},{"version":"13.2.2.2","relative_path":"libcublas/windows-x86_64/libcublas-windows-x86_64-13.2.2.2-archive.zip","sha256":"98db841fedf0ce2f723ec559fdf78bf3704d2691c5f427d2f112d223b28d3782","bytes":384716797,"group":"candidate"},{"version":"13.1.115","relative_path":"cuda_cuobjdump/windows-x86_64/cuda_cuobjdump-windows-x86_64-13.1.115-archive.zip","sha256":"ae5b23c86a7d08365c7fcb5a3e6d3c988ba76005c30cb6aab6ddf2e0dc4d9f56","bytes":6649516,"group":"audit"}]' | ConvertFrom-Json
+          foreach ($pkg in $packages) {
+            $zip = Join-Path $root (Split-Path $pkg.relative_path -Leaf)
+            Invoke-WebRequest "https://developer.download.nvidia.com/compute/cuda/redist/$($pkg.relative_path)" -MaximumRedirection 0 -OutFile $zip
+            if ((Get-Item $zip).Length -ne $pkg.bytes -or (Get-FileHash $zip).Hash -ne $pkg.sha256) { throw 'Повреждён архив' }
+            Expand-Archive -LiteralPath $zip -DestinationPath "$zip.dir"
+            $base = Join-Path "$zip.dir" ([IO.Path]::GetFileNameWithoutExtension($zip))
+            foreach ($file in Get-ChildItem -LiteralPath $base -File -Recurse) {
+              $rel = [IO.Path]::GetRelativePath($base,$file.FullName)
+              if ($rel -notmatch '^(bin|include|lib|nvvm)[\\/]') { continue }
+              $dst = Join-Path $cuda $rel
+              if (Test-Path -LiteralPath $dst) {
+                if ((Get-FileHash $dst).Hash -ne (Get-FileHash $file.FullName).Hash) { throw "Конфликт $rel" }
+              } else {
+                [void][IO.Directory]::CreateDirectory((Split-Path $dst))
+                Copy-Item -LiteralPath $file.FullName -Destination $dst
+              }
+            }
+          }
+          $required = @(
+            'bin/nvcc.exe','bin/nvcc.profile','bin/ptxas.exe','bin/nvlink.exe','bin/fatbinary.exe',
+            'bin/cudafe++.exe','bin/cuobjdump.exe','bin/x64/cudart64_13.dll',
+            'bin/x64/cublas64_13.dll','bin/x64/cublasLt64_13.dll',
+            'nvvm/bin/cicc.exe','nvvm/bin/x64/nvvm64_40_0.dll','nvvm/libdevice/libdevice.10.bc',
+            'include/cuda.h','include/cuda_runtime.h','include/crt/host_config.h',
+            'include/cublas_v2.h','include/cublasLt.h','include/cccl/cub/cub.cuh',
+            'include/cccl/thrust/version.h','include/cccl/cuda/std/__cccl/version.h',
+            'lib/x64/cuda.lib','lib/x64/cudart.lib','lib/x64/cudart_static.lib',
+            'lib/x64/cudadevrt.lib','lib/x64/cublas.lib','lib/x64/cublasLt.lib'
+          )
+          foreach ($item in $required) {
+            $target = Join-Path $cuda $item
+            if (!(Test-Path -LiteralPath $target -PathType Leaf) -or (Get-Item -LiteralPath $target).Length -eq 0) { throw "Отсутствует или пустой файл CUDA: $item" }
+          }
+          # Только окружение текущего шага на временном раннере.
+          $env:CUDA_PATH = $cuda
+          $env:Path = "$cuda\bin;$cuda\bin\x64;$cuda\nvvm\bin;$cuda\nvvm\bin\x64;$env:Path"
+          $env:INCLUDE = "$cuda\include;$cuda\include\cccl;$env:INCLUDE"
+          $env:LIB = "$cuda\lib\x64;$env:LIB"
+          $cccl = (Join-Path $cuda 'include/cccl').Replace('\','/')
+          $cudaArgs = @(
+            "-DCMAKE_CXX_FLAGS_INIT=/I`"$cccl`""
+            "-DCMAKE_CUDA_FLAGS_INIT=-I`"$cccl`""
+          )
+          if ((& "$cuda\bin\nvcc.exe" --version | Out-String) -notmatch 'V13\.1\.115\b') { throw 'nvcc' }
+          cmake -S src -B out -G Ninja @cudaArgs "-DCUDAToolkit_ROOT=$cuda" "-DCMAKE_CUDA_COMPILER=$cuda\bin\nvcc.exe" "-DCMAKE_CUDA_HOST_COMPILER=$cl" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86-real -DGGML_CUDA=ON -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=OFF -DGGML_AVX512=OFF -DGGML_AVX_VNNI=OFF -DGGML_BACKEND_DL=OFF -DGGML_BLAS=OFF -DGGML_OPENMP=OFF -DGGML_VULKAN=OFF -DGGML_CCACHE=OFF -DBUILD_SHARED_LIBS=ON -DFETCHCONTENT_FULLY_DISCONNECTED=ON -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF -DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DGGML_CUDA_NCCL=OFF -DGGML_CUDA_CUB_3DOT2=OFF
+          cmake --build out --target ace-synth --parallel 1
+          $dump = Join-Path (Split-Path $cl) 'dumpbin.exe'
+          $expected = @('ace-synth.exe','ggml.dll','ggml-base.dll','ggml-cpu.dll','ggml-cuda.dll')
+          $issues = @()
+          foreach ($name in $expected) {
+            $files = @(Get-ChildItem out -Recurse -File -Filter $name)
+            if ($files.Count -ne 1) { $issues += $name; continue }
+            $f = $files[0].FullName
+            $headers = & $dump /nologo /headers $f | Out-String
+            $deps = @(& $dump /nologo /dependents $f | Where-Object { $_ -match '^\s*[\w.+-]+\.dll\s*$' } | ForEach-Object { $_.Trim() })
+            $pe = [IO.BinaryReader]::new([IO.File]::OpenRead($f))
+            try {
+              $pe.BaseStream.Position = 60
+              $pe.BaseStream.Position = $pe.ReadUInt32()
+              if ($pe.ReadUInt32() -ne 17744 -or $pe.ReadUInt16() -ne 34404) { throw 'PE x64' }
+              $pe.BaseStream.Position += 16
+              $dll = [bool]($pe.ReadUInt16() -band 8192)
+              if ($dll -ne ($name -like '*.dll') -or $pe.ReadUInt16() -ne 523) { throw 'PE32+' }
+            } finally { $pe.Dispose() }
+            $sm = $null
+            if ($name -eq 'ggml-cuda.dll') {
+              $sm = ((& "$cuda\bin\cuobjdump.exe" --list-elf $f | Out-String) -match 'sm_86')
+              if (!$sm) { $issues += 'sm_86' }
+            }
+            foreach ($d in $deps) {
+              if ($d -notin $expected -and $d -notmatch '^api-ms-' -and !(Test-Path -LiteralPath "$cuda\bin\x64\$d") -and !(Test-Path -LiteralPath "$env:SystemRoot\System32\$d")) { $issues += $d }
+            }
+            'AUDIT ' + ([ordered]@{name=$name;bytes=$files[0].Length;sha256=(Get-FileHash -LiteralPath $f).Hash;x64=$true;dll=$dll;sm86=$sm;imports=$deps} | ConvertTo-Json -Compress)
+          }
+          if ($issues) { throw "Проверить: $issues" }
