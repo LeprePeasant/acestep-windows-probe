@@ -22,8 +22,12 @@ jobs:
           $versions = @(Get-ChildItem "$kits\Include" -Directory -Name | Where-Object { $_ -match '^10\.0\.\d+\.0$' })
           "SDK: $($versions -join ', ')"
           $before = ninja.exe --version
-          $lines = & cmd.exe /d /s /c ('""{0}" x64 10.0.22621.0 -vcvars_ver=14.29 >nul && set"' -f $bat)
-          if ($LASTEXITCODE) { throw 'vcvarsall' }
+          "Ninja: $before"
+          Push-Location -LiteralPath (Split-Path -LiteralPath $bat)
+          try {
+            $lines = & cmd.exe /d /c 'call vcvarsall.bat x64 10.0.22621.0 -vcvars_ver=14.29 >nul && set'
+            if ($LASTEXITCODE) { throw 'vcvarsall' }
+          } finally { Pop-Location }
           foreach ($line in $lines) {
             if ($line -match '^(Path|INCLUDE|LIB|LIBPATH|VCToolsInstallDir|WindowsSdkDir|WindowsSDKVersion|UniversalCRTSdkDir|UCRTVersion)=(.*)$') {
               [Environment]::SetEnvironmentVariable($Matches[1],$Matches[2],'Process')
