@@ -1,4 +1,4 @@
-name: "Диагностика среды Windows"
+name: "Версии MSVC"
 "on":
   workflow_dispatch: {}
 permissions: {}
@@ -7,100 +7,35 @@ concurrency:
   cancel-in-progress: false
 jobs:
   probe:
-    name: "Проверка инструментов без сборки"
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
     runs-on: windows-2022
     timeout-minutes: 5
     steps:
-      - name: "Версии, память и свободный диск"
+      - name: "Проверка версий без компиляции"
         shell: powershell
         timeout-minutes: 4
         run: |
           $ErrorActionPreference = 'Stop'
-          $ProgressPreference = 'SilentlyContinue'
-          Set-StrictMode -Version Latest
-          
-          function Select-NumericVersion([string]$Value) {
-              if ($Value -cmatch '\A[0-9]{1,10}(\.[0-9]{1,10}){1,3}\z') { return $Value }
-              return 'unknown'
-          }
-          
-          function Read-ToolVersion([string]$Tool) {
-              $item = Get-Command -CommandType Application -Name $Tool -ErrorAction SilentlyContinue | Select-Object -First 1
-              if ($null -eq $item) { return 'missing' }
-              $file = $item.Source
-              if ($file -notmatch '\AC:\\(Program Files\\CMake\\bin\\cmake\.exe|ProgramData\\chocolatey\\bin\\ninja\.exe|Program Files\\Ninja\\ninja\.exe|Program Files\\Microsoft Visual Studio\\2022\\Enterprise\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\Ninja\\ninja\.exe)\z') {
-                  return 'unverified'
-              }
-              $output = @(& $file --version 2>$null)
-              if ($LASTEXITCODE -ne 0 -or $output.Count -eq 0) { return 'unknown' }
-              return Select-NumericVersion ($output[0] -replace '^cmake version ', '')
-          }
-          
-          function Read-Inventory {
-              $os = Get-CimInstance -ClassName Win32_OperatingSystem -Property FreePhysicalMemory,TotalVisibleMemorySize
-              $drive = [IO.DriveInfo]::new('C:\')
-              $vc = 'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC'
-              $cl = 'missing'
-              if (Test-Path -LiteralPath $vc -PathType Container) {
-                  $versions = @(Get-ChildItem -LiteralPath $vc -Directory | Where-Object { $_.Name -match '^14\.38\.[0-9]+$' } | Sort-Object Name -Descending)
-                  foreach ($v in $versions) {
-                      $bin = Join-Path $v.FullName 'bin\Hostx64\x64'
-                      if ((Test-Path -LiteralPath "$bin\cl.exe" -PathType Leaf) -and (Test-Path -LiteralPath "$bin\link.exe" -PathType Leaf)) {
-                          $cl = Select-NumericVersion $v.Name
-                          break
-                      }
+          $found = @()
+          $roots = @('C:\Program Files\Microsoft Visual Studio','C:\Program Files (x86)\Microsoft Visual Studio')
+          foreach ($root in $roots) {
+              $dirs = Get-ChildItem -Path "$root\*\*\VC\Tools\MSVC\*" -Directory -ErrorAction SilentlyContinue
+              foreach ($dir in $dirs) {
+                  if ($dir.Name -notmatch '^\d+\.\d+\.\d+$') { continue }
+                  $bin = Join-Path $dir.FullName 'bin\Hostx64\x64'
+                  if (!(Test-Path -LiteralPath "$bin\cl.exe" -PathType Leaf)) { continue }
+                  $v = [Diagnostics.FileVersionInfo]::GetVersionInfo("$bin\cl.exe")
+                  $found += [ordered]@{
+                      tools = $dir.Name
+                      compiler = '{0}.{1}.{2}.{3}' -f $v.FileMajorPart,$v.FileMinorPart,$v.FileBuildPart,$v.FilePrivatePart
+                      linker = Test-Path -LiteralPath "$bin\link.exe" -PathType Leaf
+                      headers = Test-Path -LiteralPath "$($dir.FullName)\include\vector" -PathType Leaf
+                      crt = Test-Path -LiteralPath "$($dir.FullName)\lib\x64\libcmt.lib" -PathType Leaf
                   }
               }
-              $kit = 'C:\Program Files (x86)\Windows Kits\10'
-              $sdk = '10.0.22621.0'
-              foreach ($part in @('Include\10.0.22621.0\um\Windows.h','Lib\10.0.22621.0\um\x64\kernel32.lib','Lib\10.0.22621.0\ucrt\x64\ucrt.lib','bin\10.0.22621.0\x64\rc.exe','bin\10.0.22621.0\x64\mt.exe')) {
-                  if (!(Test-Path -LiteralPath (Join-Path $kit $part) -PathType Leaf)) { $sdk = 'missing' }
-              }
-              $cuda = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.1'
-              $toolkit = 'missing'
-              $nvcc = 'missing'
-              if ((Test-Path -LiteralPath "$cuda\bin\nvcc.exe" -PathType Leaf) -and (Test-Path -LiteralPath "$cuda\version.json" -PathType Leaf)) {
-                  $meta = Get-Content -LiteralPath "$cuda\version.json" -Raw | ConvertFrom-Json
-                  $toolkit = Select-NumericVersion $meta.cuda.version
-                  $nvcc = Select-NumericVersion $meta.cuda_nvcc.version
-              }
-              return [ordered]@{
-                  image = Select-NumericVersion $env:ImageVersion
-                  x64 = [Environment]::Is64BitProcess
-                  cpu = [Environment]::ProcessorCount
-                  ram_mib = [int][math]::Floor($os.TotalVisibleMemorySize / 1024)
-                  free_ram_mib = [int][math]::Floor($os.FreePhysicalMemory / 1024)
-                  free_disk_mib = [int][math]::Floor($drive.AvailableFreeSpace / 1MB)
-                  msvc = $cl
-                  sdk = $sdk
-                  cmake = Read-ToolVersion 'cmake.exe'
-                  ninja = Read-ToolVersion 'ninja.exe'
-                  cuda = $toolkit
-                  nvcc = $nvcc
-              }
           }
-          
-          function Get-Assessment($Data) {
-              $gaps = @()
-              if ($Data.image -eq 'unknown') { $gaps += 'image' }
-              if (!$Data.x64) { $gaps += 'x64' }
-              if ($Data.cpu -le 0 -or $Data.free_ram_mib -le 0 -or $Data.free_ram_mib -gt $Data.ram_mib) { $gaps += 'resources' }
-              if ($Data.free_disk_mib -lt 2792) { $gaps += 'disk_floor' }
-              if ($Data.msvc -notmatch '\A14\.38\.[0-9]+\z') { $gaps += 'msvc' }
-              $wanted = @{sdk='10.0.22621.0';cmake='4.2.3';ninja='1.13.2';cuda='13.1.2';nvcc='13.1.115'}
-              foreach ($key in ($wanted.Keys | Sort-Object)) {
-                  if ($Data[$key] -ne $wanted[$key]) { $gaps += $key }
-              }
-              return [ordered]@{inventory=$Data; differences=$gaps; build_allowed=$false}
-          }
-          
-          try {
-              $result = Get-Assessment (Read-Inventory)
-              Write-Output ($result | ConvertTo-Json -Compress -Depth 4)
-              if ($result.differences.Count -gt 0) { exit 1 }
-          } catch {
-              Write-Output 'PROBE_ERROR'
-              exit 2
-          }
-          exit 0
+          $image = if ($env:ImageVersion -match '^[0-9.]+$') { $env:ImageVersion } else { 'unknown' }
+          $cm = @(cmake.exe --version)[0]
+          if ($cm -notmatch '^cmake version ([0-9.]+)$') { throw 'CMake version unavailable' }
+          [ordered]@{image=$image;cmake=$Matches[1];toolsets=$found;build_allowed=$false} | ConvertTo-Json -Compress -Depth 5
+          if (!$found.Count) { exit 1 }
