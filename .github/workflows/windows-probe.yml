@@ -16,7 +16,7 @@ jobs:
         timeout-minutes: 4
         run: |
           $ErrorActionPreference = 'Stop'
-$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -version '[17,18)' -products '*' -property installationPath
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -version '[17,18)' -products '*' -property installationPath
           $bat = "$vs\VC\Auxiliary\Build\vcvarsall.bat"
           $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
           $versions = @(Get-ChildItem "$kits\Include" -Directory -Name | Where-Object { $_ -match '^10\.0\.\d+\.0$' })
