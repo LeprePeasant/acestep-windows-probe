@@ -1,4 +1,4 @@
-name: ACE CUDA 13 trial 2
+name: ACE CUDA 13 trial 3
 on:
   workflow_dispatch:
 permissions: {}
@@ -86,10 +86,22 @@ jobs:
             "-DCMAKE_CUDA_FLAGS_INIT=-I`"$cccl`""
           )
           if ((& "$cuda\bin\nvcc.exe" --version | Out-String) -notmatch 'V13\.1\.115\b') { throw 'nvcc' }
+          foreach ($list in $env:INCLUDE,$env:LIB) {
+            $dirs = @($list.Split(';') | Where-Object { $_ -like '*\VC\Tools\MSVC\*' })
+            if (!$dirs.Count -or ($dirs | Where-Object { $_ -notlike '*\MSVC\14.29.30133\*' })) { throw 'MSVC include/lib mismatch' }
+          }
+          $env:NVCC_PREPEND_FLAGS = '--use-local-env'
           $hostCl = $cl.Replace('\','/')
           if ($hostCl -notmatch '^[A-Za-z]:/.+/cl\.exe$' -or !(Test-Path -LiteralPath $hostCl -PathType Leaf)) { throw 'Invalid host compiler path' }
           cmake -S src -B out -G Ninja @cudaArgs "-DCUDAToolkit_ROOT=$cuda" "-DCMAKE_CUDA_COMPILER=$cuda\bin\nvcc.exe" "-DCMAKE_CUDA_HOST_COMPILER:FILEPATH=$hostCl" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86-real -DGGML_CUDA=ON -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=OFF -DGGML_AVX512=OFF -DGGML_AVX_VNNI=OFF -DGGML_BACKEND_DL=OFF -DGGML_BLAS=OFF -DGGML_OPENMP=OFF -DGGML_VULKAN=OFF -DGGML_CCACHE=OFF -DBUILD_SHARED_LIBS=ON -DFETCHCONTENT_FULLY_DISCONNECTED=ON -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF -DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DGGML_CUDA_NCCL=OFF -DGGML_CUDA_CUB_3DOT2=OFF
-          cmake --build out --target ace-synth --parallel 1
+          $buildFailure = $null
+          try {
+            cmake --build out --target ace-synth --parallel 1
+            if ($LASTEXITCODE) { throw "Ninja: $LASTEXITCODE" }
+          } catch {
+            $buildFailure = $_
+            Write-Warning 'Сборка прервана. Проверка доступных файлов.'
+          }
           $dump = Join-Path (Split-Path $cl) 'dumpbin.exe'
           $expected = @('ace-synth.exe','ggml.dll','ggml-base.dll','ggml-cpu.dll','ggml-cuda.dll')
           $issues = @()
@@ -118,4 +130,5 @@ jobs:
             }
             'AUDIT ' + ([ordered]@{name=$name;bytes=$files[0].Length;sha256=(Get-FileHash -LiteralPath $f).Hash;x64=$true;dll=$dll;sm86=$sm;imports=$deps} | ConvertTo-Json -Compress)
           }
+          if ($buildFailure) { throw $buildFailure }
           if ($issues) { throw "Проверить: $issues" }
