@@ -66,8 +66,9 @@ jobs:
             if (!$dirs.Count -or ($dirs | Where-Object { $_ -notlike '*\MSVC\14.29.30133\*' })) { throw 'MSVC include/lib mismatch' }
           }
           # NVCC использует проверенный cl.exe из PATH без второго пути в формате 8.3.
-          if ((Get-Command cl.exe -CommandType Application).Source -ne $cl) { throw 'MSVC PATH changed' }
-          if ((Get-Command link.exe -CommandType Application).Source -ne (Join-Path (Split-Path $cl) 'link.exe')) { throw 'MSVC linker mismatch' }
+          if ((Get-Command cl.exe).Source -ne $cl) { throw 'MSVC PATH changed' }
+          "RESULT selected_link=$((Get-Command link.exe).Source) expected=$(Join-Path (Split-Path $cl) 'link.exe')"
+          if ((Get-Command link.exe).Source -ne (Join-Path (Split-Path $cl) 'link.exe')) { throw 'MSVC linker mismatch' }
           $env:CUDAHOSTCXX = $null
           $env:NVCC_CCBIN = $null
           $env:NVCC_APPEND_FLAGS = $null
@@ -97,7 +98,7 @@ jobs:
           '@ | Set-Content -LiteralPath CMakeLists.txt -Encoding ascii
           "RESULT cl=$cl flags=$env:NVCC_PREPEND_FLAGS"
           cmake -S . -B out -G Ninja @cudaArgs "-DCUDAToolkit_ROOT=$cuda" "-DCMAKE_CUDA_COMPILER=$cuda\bin\nvcc.exe" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86-real -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-          $cmd = (Get-Content out/compile_commands.json -Raw | ConvertFrom-Json)[0].command
+          $cmd = @(Get-Content out/compile_commands.json -Raw | ConvertFrom-Json)[0].command
           if ($cmd -match '-ccbin|--compiler-bindir' -or $cmd -notmatch 'sm_86') { throw 'Unexpected compiler command' }
           "RESULT explicit_ccbin=false arch=sm_86"
           cmake --build out --target find8 --parallel 1 --verbose
