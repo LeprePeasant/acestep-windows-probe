@@ -1,4 +1,4 @@
-name: ACE CUDA 13 trial 3
+name: ACE CUDA 13 trial 4
 on:
   workflow_dispatch:
 permissions: {}
@@ -90,10 +90,14 @@ jobs:
             $dirs = @($list.Split(';') | Where-Object { $_ -like '*\VC\Tools\MSVC\*' })
             if (!$dirs.Count -or ($dirs | Where-Object { $_ -notlike '*\MSVC\14.29.30133\*' })) { throw 'MSVC include/lib mismatch' }
           }
+          # NVCC использует проверенный cl.exe из PATH без второго пути в формате 8.3.
+          if ((Get-Command cl.exe).Source -ne $cl) { throw 'MSVC PATH changed' }
+          if ((Get-Command link.exe).Source -ne (Join-Path (Split-Path $cl) 'link.exe')) { throw 'MSVC linker mismatch' }
+          $env:CUDAHOSTCXX = $null
+          $env:NVCC_CCBIN = $null
+          $env:NVCC_APPEND_FLAGS = $null
           $env:NVCC_PREPEND_FLAGS = '--use-local-env'
-          $hostCl = $cl.Replace('\','/')
-          if ($hostCl -notmatch '^[A-Za-z]:/.+/cl\.exe$' -or !(Test-Path -LiteralPath $hostCl -PathType Leaf)) { throw 'Invalid host compiler path' }
-          cmake -S src -B out -G Ninja @cudaArgs "-DCUDAToolkit_ROOT=$cuda" "-DCMAKE_CUDA_COMPILER=$cuda\bin\nvcc.exe" "-DCMAKE_CUDA_HOST_COMPILER:FILEPATH=$hostCl" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86-real -DGGML_CUDA=ON -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=OFF -DGGML_AVX512=OFF -DGGML_AVX_VNNI=OFF -DGGML_BACKEND_DL=OFF -DGGML_BLAS=OFF -DGGML_OPENMP=OFF -DGGML_VULKAN=OFF -DGGML_CCACHE=OFF -DBUILD_SHARED_LIBS=ON -DFETCHCONTENT_FULLY_DISCONNECTED=ON -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF -DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DGGML_CUDA_NCCL=OFF -DGGML_CUDA_CUB_3DOT2=OFF
+          cmake -S src -B out -G Ninja @cudaArgs "-DCUDAToolkit_ROOT=$cuda" "-DCMAKE_CUDA_COMPILER=$cuda\bin\nvcc.exe" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86-real -DGGML_CUDA=ON -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=OFF -DGGML_AVX512=OFF -DGGML_AVX_VNNI=OFF -DGGML_BACKEND_DL=OFF -DGGML_BLAS=OFF -DGGML_OPENMP=OFF -DGGML_VULKAN=OFF -DGGML_CCACHE=OFF -DBUILD_SHARED_LIBS=ON -DFETCHCONTENT_FULLY_DISCONNECTED=ON -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF -DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DGGML_CUDA_NCCL=OFF -DGGML_CUDA_CUB_3DOT2=OFF
           $buildFailure = $null
           try {
             cmake --build out --target ace-synth --parallel 1
