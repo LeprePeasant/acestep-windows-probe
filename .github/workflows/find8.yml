@@ -1,0 +1,99 @@
+name: CUDA std find probe
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  synth:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - name: Проверка std find без запуска DLL
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:GITHUB_REF -ne 'refs/heads/main' -or $env:GITHUB_RUN_ATTEMPT -ne '1') { throw 'Недопустимый запуск' }
+          $root = (New-Item -ItemType Directory "$env:RUNNER_TEMP\vf").FullName
+          Set-Location $root
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -version '[17,18)' -products '*' -property installationPath
+          $bat = "$vs\VC\Auxiliary\Build\vcvarsall.bat"
+          Push-Location -LiteralPath (Split-Path -LiteralPath $bat)
+          try {
+            $lines = & cmd.exe /d /c 'call vcvarsall.bat x64 10.0.22621.0 -vcvars_ver=14.29 >nul && set'
+            if ($LASTEXITCODE) { throw 'vcvarsall' }
+          } finally { Pop-Location }
+          foreach ($line in $lines) {
+            if ($line -match '^(Path|INCLUDE|LIB|LIBPATH|VCToolsInstallDir|WindowsSdkDir|WindowsSDKVersion|UniversalCRTSdkDir|UCRTVersion)=(.*)$') {
+              [Environment]::SetEnvironmentVariable($Matches[1],$Matches[2],'Process')
+            }
+          }
+          $cl = (Get-Command cl.exe).Source
+          if ($cl -notlike '*\14.29.30133\bin\Hostx64\x64\cl.exe' -or (Get-Item $cl).VersionInfo.FileVersionRaw.ToString() -ne '19.29.30159.0') { throw 'MSVC' }
+          if ((cmake --version)[0] -ne 'cmake version 3.31.6' -or (ninja --version) -ne '1.13.2' -or $env:WindowsSDKVersion.TrimEnd('\') -ne '10.0.22621.0') { throw 'CMake / Ninja / SDK' }
+          $cuda = (New-Item -ItemType Directory "$root\cuda").FullName
+          $packages = '[{"version":"13.1.115","relative_path":"cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-13.1.115-archive.zip","sha256":"cd3865bed3035f8773e4a6b6a83e78c57d704fdd136707e2d4813dda9b39e416","bytes":31221136,"group":"candidate"},{"version":"13.1.115","relative_path":"cuda_crt/windows-x86_64/cuda_crt-windows-x86_64-13.1.115-archive.zip","sha256":"70ceb7b7c5ef29fab700000fd0b127b7ffd4c8a78eac413ed2c39eb94437580c","bytes":138701,"group":"candidate"},{"version":"13.1.115","relative_path":"cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-13.1.115-archive.zip","sha256":"23dd0b6cde26c5a3c9a86e9e29f4067449e32e0e6e220c2a9ffbaeee32277db3","bytes":3421112,"group":"candidate"},{"version":"13.1.80","relative_path":"cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-13.1.80-archive.zip","sha256":"e6f76dba2be1850a08168e90d868b12368aacb6c7d71871efb019f2d9648e877","bytes":3035009,"group":"candidate"},{"version":"13.1.115","relative_path":"libnvvm/windows-x86_64/libnvvm-windows-x86_64-13.1.115-archive.zip","sha256":"79467dd741bb2e13b63370446d0049e6a382b0955b001ab65f2fb37a6a0ff9b7","bytes":53935842,"group":"candidate"}]' | ConvertFrom-Json
+          foreach ($pkg in $packages) {
+            $zip = Join-Path $root (Split-Path $pkg.relative_path -Leaf)
+            Invoke-WebRequest "https://developer.download.nvidia.com/compute/cuda/redist/$($pkg.relative_path)" -MaximumRedirection 0 -OutFile $zip
+            if ((Get-Item $zip).Length -ne $pkg.bytes -or (Get-FileHash $zip).Hash -ne $pkg.sha256) { throw 'Повреждён архив' }
+            Expand-Archive -LiteralPath $zip -DestinationPath "$zip.dir"
+            $base = Join-Path "$zip.dir" ([IO.Path]::GetFileNameWithoutExtension($zip))
+            foreach ($file in Get-ChildItem -LiteralPath $base -File -Recurse) {
+              $rel = [IO.Path]::GetRelativePath($base,$file.FullName)
+              if ($rel -notmatch '^(bin|include|lib|nvvm)[\\/]') { continue }
+              $dst = Join-Path $cuda $rel
+              if (Test-Path -LiteralPath $dst) {
+                if ((Get-FileHash $dst).Hash -ne (Get-FileHash $file.FullName).Hash) { throw "Конфликт $rel" }
+              } else {
+                [void][IO.Directory]::CreateDirectory((Split-Path $dst))
+                Copy-Item -LiteralPath $file.FullName -Destination $dst
+              }
+            }
+          }
+          $env:CUDA_PATH = $cuda
+          $env:Path = "$cuda\bin;$cuda\bin\x64;$cuda\nvvm\bin;$cuda\nvvm\bin\x64;$env:Path"
+          $env:INCLUDE = "$cuda\include;$cuda\include\cccl;$env:INCLUDE"
+          $env:LIB = "$cuda\lib\x64;$env:LIB"
+          foreach ($list in $env:INCLUDE,$env:LIB) {
+            $dirs = @($list.Split(';') | Where-Object { $_ -like '*\VC\Tools\MSVC\*' })
+            if (!$dirs.Count -or ($dirs | Where-Object { $_ -notlike '*\MSVC\14.29.30133\*' })) { throw 'MSVC include/lib mismatch' }
+          }
+          $bin = Split-Path $cl
+          $hostCl = $cl.Replace('\','/')
+          @'
+          #include <algorithm>
+          #include <cstdint>
+          #define STR1(x) #x
+          #define STR(x) STR1(x)
+          #pragma message("PROBE_MSC=" STR(_MSC_VER) " STL=" STR(_MSVC_STL_UPDATE))
+          __global__ void sample(unsigned long long *v) { *v = 1; }
+          extern "C" __declspec(dllexport) const std::uint64_t *find8(const std::uint64_t *a, const std::uint64_t *b, std::uint64_t key) {
+              static_assert(sizeof(key)==8);
+              return std::find(a,b,key);
+          }
+          '@ | Set-Content -LiteralPath probe.cu -Encoding ascii
+          $PSNativeCommandUseErrorActionPreference = $false
+          foreach ($mode in 'baseline','fixed') {
+            if ($mode -eq 'fixed') { $env:NVCC_PREPEND_FLAGS = '--use-local-env' }
+            else { $env:NVCC_PREPEND_FLAGS = $null }
+            $obj = "$mode.obj"
+            $dll = "$mode.dll"
+            $cc = & "$cuda\bin\nvcc.exe" -ccbin "$hostCl" -std=c++17 -arch=sm_86 -O3 -Xcompiler '/MD,/O2,/EHsc' -c probe.cu -o $obj 2>&1
+            $rc = $LASTEXITCODE
+            "RESULT $mode compile=$rc"
+            $cc | ForEach-Object { "$_" } | Select-Object -Last 10
+            if ($rc) { if ($mode -eq 'fixed') { throw 'compile' }; continue }
+            $syms = & "$bin\dumpbin.exe" /nologo /symbols $obj
+            if ($LASTEXITCODE) { throw 'dumpbin' }
+            $ref = [bool]($syms -match 'UNDEF.*__std_find_trivial_8')
+            "RESULT $mode reference=$ref"
+            $log = & "$bin\link.exe" /NOLOGO /DLL /MACHINE:X64 /INCREMENTAL:NO "/OUT:$dll" $obj cudart.lib 2>&1
+            $status = $LASTEXITCODE
+            $log | ForEach-Object { "$_" } | Select-Object -Last 8
+            "RESULT $mode link=$status"
+            if ($status) { if ($mode -eq 'fixed') { throw 'link' }; continue }
+            $exports = & "$bin\dumpbin.exe" /nologo /exports $dll
+            if ($LASTEXITCODE -or !($exports -match '\bfind8\b')) { throw 'export' }
+            "RESULT $mode export=find8 sha256=$((Get-FileHash $dll).Hash)"
+          }
