@@ -1,4 +1,4 @@
-name: CUDA std find probe
+name: CMake Ninja CUDA std find probe
 on:
   workflow_dispatch:
 permissions: {}
@@ -55,45 +55,58 @@ jobs:
           $env:Path = "$cuda\bin;$cuda\bin\x64;$cuda\nvvm\bin;$cuda\nvvm\bin\x64;$env:Path"
           $env:INCLUDE = "$cuda\include;$cuda\include\cccl;$env:INCLUDE"
           $env:LIB = "$cuda\lib\x64;$env:LIB"
+          $cccl = (Join-Path $cuda 'include/cccl').Replace('\','/')
+          $cudaArgs = @(
+            "-DCMAKE_CXX_FLAGS_INIT=/I`"$cccl`""
+            "-DCMAKE_CUDA_FLAGS_INIT=-I`"$cccl`""
+          )
+          if ((& "$cuda\bin\nvcc.exe" --version | Out-String) -notmatch 'V13\.1\.115\b') { throw 'nvcc' }
           foreach ($list in $env:INCLUDE,$env:LIB) {
             $dirs = @($list.Split(';') | Where-Object { $_ -like '*\VC\Tools\MSVC\*' })
             if (!$dirs.Count -or ($dirs | Where-Object { $_ -notlike '*\MSVC\14.29.30133\*' })) { throw 'MSVC include/lib mismatch' }
           }
-          $bin = Split-Path $cl
-          $hostCl = $cl.Replace('\','/')
+          # NVCC использует проверенный cl.exe из PATH без второго пути в формате 8.3.
+          if ((Get-Command cl.exe -CommandType Application).Source -ne $cl) { throw 'MSVC PATH changed' }
+          if ((Get-Command link.exe -CommandType Application).Source -ne (Join-Path (Split-Path $cl) 'link.exe')) { throw 'MSVC linker mismatch' }
+          $env:CUDAHOSTCXX = $null
+          $env:NVCC_CCBIN = $null
+          $env:NVCC_APPEND_FLAGS = $null
+          $env:NVCC_PREPEND_FLAGS = '--use-local-env'
           @'
           #include <algorithm>
           #include <cstdint>
           #define STR1(x) #x
           #define STR(x) STR1(x)
           #pragma message("PROBE_MSC=" STR(_MSC_VER) " STL=" STR(_MSVC_STL_UPDATE))
+          #if _MSC_VER != 1929 || _MSVC_STL_UPDATE != 202105L
+          #error Unexpected MSVC STL
+          #endif
           __global__ void sample(unsigned long long *v) { *v = 1; }
           extern "C" __declspec(dllexport) const std::uint64_t *find8(const std::uint64_t *a, const std::uint64_t *b, std::uint64_t key) {
               static_assert(sizeof(key)==8);
               return std::find(a,b,key);
           }
           '@ | Set-Content -LiteralPath probe.cu -Encoding ascii
-          $PSNativeCommandUseErrorActionPreference = $false
-          foreach ($mode in 'baseline','fixed') {
-            if ($mode -eq 'fixed') { $env:NVCC_PREPEND_FLAGS = '--use-local-env' }
-            else { $env:NVCC_PREPEND_FLAGS = $null }
-            $obj = "$mode.obj"
-            $dll = "$mode.dll"
-            $cc = & "$cuda\bin\nvcc.exe" -ccbin "$hostCl" -std=c++17 -arch=sm_86 -O3 -Xcompiler '/MD,/O2,/EHsc' -c probe.cu -o $obj 2>&1
-            $rc = $LASTEXITCODE
-            "RESULT $mode compile=$rc"
-            $cc | ForEach-Object { "$_" } | Select-Object -Last 10
-            if ($rc) { if ($mode -eq 'fixed') { throw 'compile' }; continue }
-            $syms = & "$bin\dumpbin.exe" /nologo /symbols $obj
-            if ($LASTEXITCODE) { throw 'dumpbin' }
-            $ref = [bool]($syms -match 'UNDEF.*__std_find_trivial_8')
-            "RESULT $mode reference=$ref"
-            $log = & "$bin\link.exe" /NOLOGO /DLL /MACHINE:X64 /INCREMENTAL:NO "/OUT:$dll" $obj cudart.lib 2>&1
-            $status = $LASTEXITCODE
-            $log | ForEach-Object { "$_" } | Select-Object -Last 8
-            "RESULT $mode link=$status"
-            if ($status) { if ($mode -eq 'fixed') { throw 'link' }; continue }
-            $exports = & "$bin\dumpbin.exe" /nologo /exports $dll
-            if ($LASTEXITCODE -or !($exports -match '\bfind8\b')) { throw 'export' }
-            "RESULT $mode export=find8 sha256=$((Get-FileHash $dll).Hash)"
-          }
+          @'
+          cmake_minimum_required(VERSION 3.18)
+          project(find8 LANGUAGES C CXX)
+          find_package(CUDAToolkit REQUIRED)
+          enable_language(CUDA)
+          add_library(find8 SHARED probe.cu)
+          set_target_properties(find8 PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES CUDA_RUNTIME_LIBRARY Shared)
+          '@ | Set-Content -LiteralPath CMakeLists.txt -Encoding ascii
+          "RESULT cl=$cl flags=$env:NVCC_PREPEND_FLAGS"
+          cmake -S . -B out -G Ninja @cudaArgs "-DCUDAToolkit_ROOT=$cuda" "-DCMAKE_CUDA_COMPILER=$cuda\bin\nvcc.exe" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86-real -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          $cmd = (Get-Content out/compile_commands.json -Raw | ConvertFrom-Json)[0].command
+          if ($cmd -match '-ccbin|--compiler-bindir' -or $cmd -notmatch 'sm_86') { throw 'Unexpected compiler command' }
+          "RESULT explicit_ccbin=false arch=sm_86"
+          cmake --build out --target find8 --parallel 1 --verbose
+          $obj = @(Get-ChildItem out -Filter probe.cu.obj -Recurse -File)
+          if ($obj.Count -ne 1) { throw 'object' }
+          $dump = Join-Path (Split-Path $cl) 'dumpbin.exe'
+          $syms = & $dump /nologo /symbols $obj[0].FullName
+          if (!$syms -or ($syms -match 'UNDEF.*__std_find_trivial_8')) { throw 'symbol' }
+          $dll = (Resolve-Path out/find8.dll).Path
+          $exports = & $dump /nologo /exports $dll
+          if (!($exports -match '\bfind8\b')) { throw 'export' }
+          "RESULT undefined_find8=false export=find8 bytes=$((Get-Item $dll).Length) sha256=$((Get-FileHash $dll).Hash)"
